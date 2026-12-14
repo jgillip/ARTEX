@@ -6,8 +6,9 @@ package llmrec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -15,6 +16,11 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
+
+// errStreamAbandoned marks a stream whose consumer stopped reading before
+// message_stop while its context was still live. The call did not complete,
+// so it is metered as an error rather than inferred from ctx.Err().
+var errStreamAbandoned = errors.New("llmrec: consumer stopped reading before message_stop")
 
 type taskIDContextKey struct{}
 type workerContextKey struct{}
@@ -190,6 +196,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			usage       llm.Usage
 			stopReason  string
 			streamErr   error
+			complete    bool // message_stop was seen
 		)
 
 		finished := false
@@ -204,7 +211,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			}
 			// Lightweight metering row — always written.
 			r.recordUsage(ctx, taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
-			// Opt-in context size telemetry — independent of recordBodies.
+			// Context size telemetry (on by default) — independent of recordBodies.
 			if collectContext {
 				r.recordContext(taskID, worker, ctxMetrics, usage, status)
 			}
@@ -246,8 +253,21 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 					stopReason = ev.StopReason
 				}
 				usage.MergeEcho(ev.Usage)
+			case llm.SEMessageStop:
+				complete = true
 			}
 			if !yield(ev, err) {
+				// The consumer stopped early. Decide the status here from what
+				// is known, not later in the deferred finish: the call only
+				// counts as "ok" if message_stop arrived and ctx is live.
+				switch {
+				case ctx.Err() != nil:
+					finish(ctx.Err())
+				case !complete:
+					finish(errStreamAbandoned)
+				default:
+					finish(nil)
+				}
 				return
 			}
 		}
@@ -343,7 +363,7 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 		Status:        status,
 	})
 	if err != nil {
-		log.Printf("[llmusage] insert: %v", err)
+		slog.Error("[llmusage] insert failed", "err", err)
 	}
 }
 
@@ -404,7 +424,7 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 	}
 
 	if err := r.pg.InsertLLMRecord(rec); err != nil {
-		log.Printf("[llmrec] insert: %v", err)
+		slog.Error("[llmrec] insert failed", "err", err)
 	}
 }
 

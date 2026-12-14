@@ -156,7 +156,7 @@ func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Con
 	if dl <= 0 && !final {
 		return base // no timeout → unchanged behavior
 	}
-	return agent.WithTaskClock(base, agent.TaskClock{DeadlineUnix: dl, Final: final})
+	return agent.WithTaskClock(base, agent.TaskClock{DeadlineUnix: dl, BudgetSeconds: t.TimeoutSeconds, Final: final})
 }
 
 // ---------- coordinator ----------
@@ -187,7 +187,9 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 }
 
 // deadlineCoordinator waits until the task's absolute deadline, then runs the settle
-// sequence. Absolute wall clock: it keeps counting through pauses.
+// sequence. The budget counts running time only: it never settles while the task
+// is user-paused, and resuming credits the paused interval back onto deadline_at
+// (#1), so the deadline is re-read once the pause ends.
 func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 	for {
 		select {
@@ -198,6 +200,14 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
 			return // already finished (goals met / failed) — nothing to time out
 		}
+		// User pause only (lifecycle flag): Engine.IsPaused also covers the
+		// queue-admission and delete barriers, which do not freeze the budget.
+		if t.lifecycleSnapshot().Paused {
+			if sleepCtx(ctx, deadlinePollInterval) {
+				return
+			}
+			continue
+		}
 		dl := e.taskDeadline(t)
 		if dl <= 0 {
 			if sleepCtx(ctx, deadlinePollInterval) { // not yet stamped (task hasn't really run)
@@ -206,13 +216,15 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			continue
 		}
 		if remaining := time.Until(time.Unix(dl, 0)); remaining > 0 {
-			nap := remaining
-			if nap > deadlineMaxSleep {
-				nap = deadlineMaxSleep
-			}
+			nap := min(remaining, deadlineMaxSleep)
 			if sleepCtx(ctx, nap) {
 				return
 			}
+			continue
+		}
+		if live := t.lifecycleSnapshot().DeadlineAt; live > dl {
+			// A resume credited the pause after this deadline was cached.
+			e.deadline.Store(t.ID, live)
 			continue
 		}
 		e.settleTask(ctx, t, false)
@@ -233,6 +245,15 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
 		log.Printf("[deadline] task %s reached the timeout limit, entering the settle sequence", t.ID)
 	}
 
+	// A deadline can win the race to settle an already over-budget task.
+	ledger, budgetErr := e.budgetFor(t.ID)
+	hardBudget := ledger != nil && ledger.State().HardExhausted
+	if budgetErr != nil || hardBudget {
+		// Stop in-flight calls immediately when spend cannot be verified or the
+		// ledger already exceeds the ceiling including its wrap-up reserve.
+		e.cancelExec(t.ID, agent.AbortSettleDrainTimeout)
+	}
+
 	// ④ wait for running workers/planners to drain (running runs enter wrap-up on their own
 	// via the clamped MaxDuration); if not drained within the grace period, hard-cancel the
 	// task's exec ctx (the settling-aware branches classify it correctly).
@@ -250,7 +271,18 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
 	}
 
 	// ⑤ one final planner round (task-timeout words, final goal judgment, no new intents).
-	met := e.runFinalPlannerRound(ctx, t, budget)
+	// Circuit breaker: once lifetime spend has already exceeded the task budget plus
+	// its wrap-up reserve, skip the final planner round so an over-budget task never
+	// burns extra LLM calls while settling.
+	var met bool
+	if budgetErr != nil {
+		log.Printf("[budget] task %s: skipping final planner round because spend is unknown", t.ID)
+	} else if hardBudget || (ledger != nil && ledger.State().HardExhausted) {
+		hardBudget = true
+		log.Printf("[budget] task %s lifetime spend exceeded hard ceiling, skipping final planner round", t.ID)
+	} else {
+		met = e.runFinalPlannerRound(ctx, t, budget, ledger)
+	}
 	if !e.beginTaskOperation(t.ID) {
 		return
 	}
@@ -269,8 +301,16 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
 	endReason := ""
 	if budget {
 		endReason = db.EndReasonBudget
-		e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-			Summary: "Task run budget exhausted: forced wrap-up done, task stopped (final state " + status + ")"})
+		if t.Store != nil {
+			summary := "Task run budget exhausted: forced wrap-up done, task stopped (final state " + status + ")"
+			if hardBudget {
+				summary = "Task run budget exhausted beyond wrap-up reserve: skipped final planner round, task stopped (final state " + status + ")"
+			}
+			e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
+		}
+	}
+	if e.m == nil {
+		return
 	}
 	won, err := e.m.SetTaskStatusGuarded(t.ID, status, endReason)
 	switch {
@@ -286,7 +326,7 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
 // runFinalPlannerRound drives exactly ONE terminal planner round with the
 // task-timeout planner words (final goal judgment; no new intents). Waits for the
 // LLM to be ready (bounded by ctx) so a completable task isn't mis-judged timeout.
-func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool) (met bool) {
+func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool, ledger *agent.BudgetLedger) (met bool) {
 	if e.IsDeleting(t.ID) {
 		return false
 	}
@@ -308,7 +348,7 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool)
 	fctx := e.clockCtx(ctx, t, !budget)
 	label := "task timeout settle"
 	if budget {
-		fctx = e.budgetRoundCtx(fctx, t, true)
+		fctx = budgetRoundCtx(fctx, ledger, true)
 		label = "task budget settle"
 	}
 	if !e.beginTaskOperation(t.ID) {
@@ -327,7 +367,27 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool)
 	if err != nil {
 		log.Printf("[deadline] task %s final planning error: %v", t.ID, err)
 	} else if met {
-		log.Printf("[deadline] task %s final judgment: goal met: %s", t.ID, reason)
+		log.Printf("[deadline] task %s final judgment: goal met: %q", t.ID, reason)
 	}
 	return met
+}
+
+// refreshTaskDeadline re-seeds the cached deadline from the live handle after an
+// admission moved deadline_at (the paused interval credited back on resume).
+func (e *Engine) refreshTaskDeadline(t *Task) {
+	if dl := t.lifecycleSnapshot().DeadlineAt; dl > 0 {
+		e.deadline.Store(t.ID, dl)
+	}
+}
+
+// ExtendTaskDeadline updates the engine's cached deadline and ensures the
+// deadline coordinator is running for this task.
+func (e *Engine) ExtendTaskDeadline(ctx context.Context, t *Task, deadlineAt int64) {
+	if e == nil || t == nil {
+		return
+	}
+	if deadlineAt > 0 {
+		e.deadline.Store(t.ID, deadlineAt)
+	}
+	e.startDeadlineCoordinator(ctx, t)
 }

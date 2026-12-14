@@ -20,7 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -39,6 +39,8 @@ type Compactor struct {
 	n, m     int           // minor / major thresholds (§7 N=20, M=8)
 	cooldown time.Duration // min gap between compactions per task (§7 60s)
 	maxDur   time.Duration // hard cap on one background compaction
+
+	maxTokensFn func() int // resolver: the profile's per-reply output cap (nil/0 = none)
 
 	mu      sync.Mutex
 	running map[int64]bool
@@ -61,6 +63,29 @@ func NewCompactor(prov llm.Provider, model string) *Compactor {
 	}
 }
 
+// compactionMaxTokens is the output cap of one compaction summary when the
+// profile sets none, or a smaller one.
+const compactionMaxTokens = 1500
+
+// SetMaxTokens wires a resolver for the profile's per-reply output cap. A cap
+// above compactionMaxTokens raises the summary's cap to it, so models whose
+// thinking counts against max_tokens can still finish the summary (#1413).
+func (c *Compactor) SetMaxTokens(fn func() int) {
+	if c == nil {
+		return
+	}
+	c.maxTokensFn = fn
+}
+
+func (c *Compactor) maxTokens() int {
+	if c.maxTokensFn != nil {
+		if n := c.maxTokensFn(); n > compactionMaxTokens {
+			return n
+		}
+	}
+	return compactionMaxTokens
+}
+
 // OnPlannerRound is the single entry the planner calls each wake-up. It bumps the
 // round, maintains the cold stamps synchronously, then (if a threshold is hit and
 // no compaction is running / cooling down) launches a background compaction that
@@ -71,7 +96,7 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 	}
 	round, uncompressed, activeDigests, err := c.maintain(ts)
 	if err != nil {
-		log.Printf("[compaction] maintain exp=%d: %v", ts.ID(), err)
+		slog.Warn("[compaction] maintain failed", "exp", ts.ID(), "err", err)
 		return
 	}
 	needMinor := uncompressed >= c.n
@@ -234,8 +259,6 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 		}
 		toCreate = append(toCreate, b)
 	}
-	// Supersede stale digests FIRST (atomic drop of their covers edges) so a member
-	// is never covered by both an old and a new digest (§5.1 one-member-one-digest).
 	var stale []int64
 	for _, d := range active {
 		sig, _ := digestSigGen(d)
@@ -243,28 +266,65 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 			stale = append(stale, d.ID)
 		}
 	}
-	if err := ts.SupersedeDigests(stale); err != nil {
-		log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
-	}
+	// Prepare EVERY replacement before retiring anything. Superseding first
+	// meant one failed compression (provider error, truncation, empty body)
+	// left the stale digest retired with no replacement written, and the
+	// stranded members sat below both retry thresholds (minor needs n
+	// uncovered cold nodes, major needs m active digests, and the failed
+	// major had just dropped the active count below m), so cold history
+	// silently vanished from the planner overview. Aborting the whole major
+	// untouched keeps the active count at the threshold, so the next round
+	// after cooldown retries the regrouping; the cost is re-compressing the
+	// blocks that succeeded.
+	prepared := make([]db.PreparedDigest, 0, len(toCreate))
 	for _, b := range toCreate {
-		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
+		p, err := c.prepareBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
+		if err != nil {
+			slog.Warn("[compaction] major aborted, digests left untouched", "exp", ts.ID(), "block", b.Members, "err", err)
+			return
+		}
+		if p != nil { // nil: block dissolved below K on the liveness recheck, nothing to insert
+			prepared = append(prepared, *p)
+		}
+	}
+	// Commit phase: supersede stale and insert replacements in one
+	// transaction, so a member is never covered by both an old and a new
+	// digest (§5.1 one-member-one-digest) and never by neither.
+	if err := ts.ReplaceDigests(stale, prepared); err != nil {
+		slog.Warn("[compaction] replace digests failed", "exp", ts.ID(), "err", err)
 	}
 }
 
-// foldBlock compresses one block and writes its digest — with a commit-time
-// liveness recheck (§ concurrency): between grouping and write the graph may have
-// changed, so any member that has since gone hot (revived) is dropped from the
-// covers set. If the block dissolves below K it is skipped.
+// foldBlock compresses one block and writes its digest (minor's per-block
+// path: existing digests are untouched, so a failure just skips this block).
 func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
+	p, err := c.prepareBlock(ctx, ts, g, b, nodeByID, cvers, generation)
+	if err != nil || p == nil {
+		return
+	}
+	if _, err := ts.AddDigest(p.Payload, p.MemberIDs); err != nil {
+		slog.Warn("[compaction] add digest failed", "exp", ts.ID(), "err", err)
+	}
+}
+
+// prepareBlock compresses one block and builds its digest payload, writing
+// nothing. It carries the commit-time liveness recheck (§ concurrency):
+// between grouping and write the graph may have changed, so any member that
+// has since gone hot (revived) is dropped from the covers set. Returns
+// (nil, nil) when the block dissolves below K: prepared-with-nothing, so a
+// major still retires the stale digest that covered those now-hot members.
+// A non-nil error means preparation failed and the caller must not retire
+// or replace anything on this block's behalf.
+func (c *Compactor) prepareBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) (*db.PreparedDigest, error) {
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
-		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
-		return
+		slog.Warn("[compaction] compress failed", "exp", ts.ID(), "block", b.Members, "err", err)
+		return nil, err
 	}
 	// Re-read fresh state and drop any member that revived while we compressed.
 	fresh, _, err := loadColdGraph(ts)
 	if err != nil {
-		return
+		return nil, err
 	}
 	freshHot := fresh.hotSet()
 	members := make([]int64, 0, len(b.Members))
@@ -274,13 +334,11 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		}
 	}
 	if len(members) < c.params.K {
-		return // block revived out from under us — leave those nodes hot, don't fold
+		return nil, nil // block revived out from under us: leave those nodes hot, don't fold
 	}
 	final := block{Members: members, Anchors: b.Anchors}
 	payload := digestPayload(body, final, nodeByID, generation, blockSignature(final, cvers))
-	if _, err := ts.AddDigest(payload, members); err != nil {
-		log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
-	}
+	return &db.PreparedDigest{Payload: payload, MemberIDs: members}, nil
 }
 
 // generationFor computes a digest's re-digestion generation (§1): 1 for a fresh fold; for a major
@@ -537,18 +595,37 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 	return sb.String()
 }
 
+// isThinkingBetweenToolsError reports an Anthropic 400 telling the caller that
+// the model rejects thinking.type="disabled" and requires "between_tools" instead
+// (e.g. Claude Sonnet 5.5, #550).
+func isThinkingBetweenToolsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "between_tools") && strings.Contains(msg, "thinking")
+}
+
 // compress runs the §4 body LLM call on one block. Uses the same model the agent
-// runs on; thinking disabled (a pure summarization step).
+// runs on without forcing thinking.type="disabled" (models such as Claude Sonnet
+// 5.5 reject {"type":"disabled"} with HTTP 400; inheriting the profile's working
+// thinking setting avoids sending an unsupported parameter, #550).
 func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByID map[int64]*db.Node) (string, error) {
 	req := llm.CompletionRequest{
 		System:    []string{compressionSystem},
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
-		MaxTokens: 1500,
-		Thinking:  "disabled",
+		MaxTokens: c.maxTokens(),
 	}
-	msg, _, _, err := c.prov.Complete(ctx, req)
+	msg, stop, _, err := c.prov.Complete(ctx, req)
+	if err != nil && isThinkingBetweenToolsError(err) {
+		req.Thinking = "between_tools"
+		msg, stop, _, err = c.prov.Complete(ctx, req)
+	}
 	if err != nil {
 		return "", err
+	}
+	if stop == "max_tokens" || stop == "length" {
+		return "", fmt.Errorf("compaction summary truncated (%s)", stop)
 	}
 	body := strings.TrimSpace(msg.Text())
 	if body == "" {

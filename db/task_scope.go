@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
@@ -24,12 +25,14 @@ type TaskScope struct {
 	CompanyID *int64 `json:"company_id,omitempty"`
 	// CompanyName is resolved for kind=company so callers can label a scope row
 	// without a second lookup. Empty when the row is not a company reference.
-	CompanyName string `json:"company_name,omitempty"`
-	Domain      string `json:"domain,omitempty"`
-	Net         string `json:"net,omitempty"`
-	Value       string `json:"value,omitempty"`
-	Source      string `json:"source"`
-	Reason      string `json:"reason,omitempty"`
+	CompanyName        string `json:"company_name,omitempty"`
+	Domain             string `json:"domain,omitempty"`
+	Net                string `json:"net,omitempty"`
+	Value              string `json:"value,omitempty"`
+	Source             string `json:"source"`
+	Reason             string `json:"reason,omitempty"`
+	Expanded           bool   `json:"expanded,omitempty"`
+	ApprovedByOperator bool   `json:"approved_by_operator"`
 }
 
 // stripHostPort drops a trailing :port from a host:port / ip:port / [ipv6]:port
@@ -46,16 +49,18 @@ func stripHostPort(v string) string {
 }
 
 // ipToHostCIDR turns a bare IP into its single-host CIDR (/32 or /128). "" if invalid.
+// The address is written in canonical form: an IPv4-mapped IPv6 address as its
+// IPv4 address, IPv6 in lower case and compressed. The cidr cast rejects a v4
+// prefix length on an IPv6 spelling, and one network must have one key.
 func ipToHostCIDR(ip string) string {
-	ip = strings.TrimSpace(ip)
-	p := net.ParseIP(ip)
+	p := net.ParseIP(strings.TrimSpace(ip))
 	if p == nil {
 		return ""
 	}
-	if p.To4() != nil {
-		return ip + "/32"
+	if v4 := p.To4(); v4 != nil {
+		return v4.String() + "/32"
 	}
-	return ip + "/128"
+	return p.String() + "/128"
 }
 
 // upsertTaskScope inserts one scope row idempotently (uq_task_scope). A duplicate is
@@ -82,17 +87,34 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 		src = "auto"
 	}
 	query := `
-INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason)
-VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''))
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),$9,$10)
 ON CONFLICT DO NOTHING`
+	if ts.ApprovedByOperator {
+		// Operator-only path may promote an existing unapproved coverage row to
+		// approved_by_operator=true (and clear expanded). Agent/auto paths never
+		// enter this branch and always use ON CONFLICT DO NOTHING with false.
+		query = `
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
+ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
+DO UPDATE SET approved_by_operator = TRUE, source = 'manual', expanded = FALSE
+WHERE NOT task_scope.approved_by_operator OR task_scope.source <> 'manual' OR task_scope.expanded`
+	}
 	var (
 		result sql.Result
 		err    error
 	)
-	if s.tx != nil {
-		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+	if ts.ApprovedByOperator {
+		if s.tx != nil {
+			result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		} else {
+			result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		}
+	} else if s.tx != nil {
+		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded, false)
 	} else {
-		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded, false)
 	}
 	if err != nil {
 		return false, err
@@ -146,15 +168,40 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 	return nil
 }
 
-// AddAgentScope parses a (kind,value) pair and records it as task scope.
-// source is "agent" when called from an LLM tool, "manual" from the UI.
-// company: value = company name or id (must already exist). root_domain/subdomain:
-// value = a domain. ip/cidr: value = an IP or CIDR (bare IP → /32,/128).
+// AddOperatorScope records an operator-approved task_scope row from an
+// authenticated operator API/UI path. This is the ONLY scope-addition helper
+// that sets approved_by_operator=true (in addition to TaskCreateOptions.CompanyIDs
+// at task creation). AddAgentScope and AddAutoScope always leave it false.
+// The task_scope row and a company grant's egress snapshot commit together.
+func (s *AssetStore) AddOperatorScope(taskID int64, kind, value, reason string) (TaskScope, error) {
+	if s.tx != nil {
+		return s.addScopeInternal(taskID, kind, value, reason, "manual", true)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return TaskScope{TaskID: taskID, Kind: kind, Source: "manual", Reason: reason, ApprovedByOperator: true}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	scoped := &AssetStore{db: s.db, company: s.company, tx: tx}
+	ts, err := scoped.addScopeInternal(taskID, kind, value, reason, "manual", true)
+	if err != nil {
+		return ts, err
+	}
+	return ts, tx.Commit()
+}
+
+// AddAgentScope parses a (kind,value) pair and records it as coverage-only task
+// scope (approved_by_operator is ALWAYS false). Call AddOperatorScope from
+// operator API/UI handlers when granting operator-approved scope.
 func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source string) (TaskScope, error) {
+	return s.addScopeInternal(taskID, kind, value, reason, source, false)
+}
+
+func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source string, approvedByOperator bool) (TaskScope, error) {
 	if source == "" {
 		source = "agent"
 	}
-	ts := TaskScope{TaskID: taskID, Kind: kind, Source: source, Reason: reason}
+	ts := TaskScope{TaskID: taskID, Kind: kind, Source: source, Reason: reason, ApprovedByOperator: approvedByOperator}
 	if taskID <= 0 {
 		return ts, fmt.Errorf("task_id is required")
 	}
@@ -208,10 +255,14 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		if v == "" {
 			return ts, fmt.Errorf("invalid ip/cidr: %s", value)
 		}
-		if _, _, err := net.ParseCIDR(v); err != nil {
+		_, ipnet, err := net.ParseCIDR(v)
+		if err != nil {
 			return ts, fmt.Errorf("invalid ip/cidr: %s", value)
 		}
-		ts.Net = v
+		// Store the network, not the value as typed: the cidr cast rejects
+		// host bits right of the mask (192.168.1.10/24), as company scope
+		// already handles it.
+		ts.Net = ipnet.String()
 	case "icp", "keyword":
 		parsed, err := ParseScopeInput(ScopeInput{Kind: kind, Value: value})
 		if err != nil {
@@ -221,28 +272,143 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	default:
 		return ts, fmt.Errorf("unsupported kind: %s (company/root_domain/subdomain/ip/cidr/icp/keyword)", kind)
 	}
+	if source == "agent" {
+		expanded, err := s.isScopeExpansion(taskID, ts)
+		if err != nil {
+			// The declared scope could not be read, so coverage is unknown:
+			// record the addition as an expansion rather than as in-scope.
+			expanded = true
+		}
+		ts.Expanded = expanded
+	}
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err
+	}
+	if approvedByOperator && ts.Kind == "company" && ts.CompanyID != nil {
+		// Freeze the inventory this approval covers. The sandbox proxy reads the
+		// snapshot, so a later agent write to company_scope cannot widen it.
+		// Re-approving the same company refreshes the snapshot.
+		var ex egressExecer = s.db
+		if s.tx != nil {
+			ex = s.tx
+		}
+		if err := snapshotCompanyEgress(ex, taskID, []int64{*ts.CompanyID}); err != nil {
+			return ts, fmt.Errorf("record company egress snapshot: %w", err)
+		}
 	}
 	return ts, nil
 }
 
-// DeleteTaskScope removes a single scope row by id, scoped to the given task.
-// Returns whether a row was actually deleted.
-func (s *AssetStore) DeleteTaskScope(taskID, scopeID int64) (bool, error) {
-	res, err := s.db.Exec(`DELETE FROM task_scope WHERE id=$1 AND task_id=$2`, scopeID, taskID)
+// isScopeExpansion reports whether adding candidate widens an already-declared
+// task scope. When the task has no declared scope yet (initial goal registration)
+// it returns false. When covered by an existing declared root_domain, company,
+// cidr/ip, or exact entry it returns false; otherwise true.
+func (s *AssetStore) isScopeExpansion(taskID int64, candidate TaskScope) (bool, error) {
+	existing, err := s.ListTaskScope(taskID)
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	var declared []TaskScope
+	for _, r := range existing {
+		if r.Source != "auto" {
+			declared = append(declared, r)
+		}
+	}
+	if len(declared) == 0 {
+		return false, nil
+	}
+	for _, r := range declared {
+		if scopeRowCovers(r, candidate) {
+			return false, nil
+		}
+	}
+	// Also check if candidate's domain is owned by an already-declared company scope.
+	if candidate.Domain != "" && s.company != nil {
+		for _, r := range declared {
+			if r.Kind == "company" && r.CompanyID != nil && *r.CompanyID > 0 {
+				var matched int
+				err := s.db.QueryRow(
+					`SELECT 1 FROM company_scope WHERE company_id=$1 AND kind='domain' AND ($2 = domain OR right($2, length(domain)+1) = '.' || domain) LIMIT 1`,
+					*r.CompanyID, candidate.Domain,
+				).Scan(&matched)
+				if err == nil && matched == 1 {
+					return false, nil
+				}
+			}
+		}
+	}
+	return true, nil
+}
+
+func scopeRowCovers(existing, cand TaskScope) bool {
+	switch cand.Kind {
+	case "root_domain", "subdomain":
+		if existing.Domain == "" || cand.Domain == "" {
+			return false
+		}
+		if existing.Kind == "root_domain" {
+			return cand.Domain == existing.Domain || strings.HasSuffix(cand.Domain, "."+existing.Domain)
+		}
+		if existing.Kind == "subdomain" {
+			return cand.Domain == existing.Domain
+		}
+	case "ip", "cidr":
+		if existing.Net == "" || cand.Net == "" {
+			return false
+		}
+		_, eNet, eErr := net.ParseCIDR(existing.Net)
+		cIP, cNet, cErr := net.ParseCIDR(cand.Net)
+		if eErr != nil || cErr != nil {
+			return false
+		}
+		eOnes, eBits := eNet.Mask.Size()
+		cOnes, cBits := cNet.Mask.Size()
+		return eBits == cBits && eOnes <= cOnes && eNet.Contains(cIP)
+	case "company":
+		return existing.Kind == "company" && existing.CompanyID != nil && cand.CompanyID != nil && *existing.CompanyID == *cand.CompanyID
+	case "icp", "keyword":
+		return existing.Kind == cand.Kind && strings.EqualFold(existing.Value, cand.Value)
+	}
+	return false
+}
+
+// DeleteTaskScope removes a single scope row by id, scoped to the given task.
+// Returns whether a row was actually deleted. Deleting a company grant also
+// drops its materialized task_scope_egress entries: leaving them would keep the
+// task's egress proxy open after the operator revoked the company.
+func (s *AssetStore) DeleteTaskScope(taskID, scopeID int64) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var kind string
+	var companyID sql.NullInt64
+	err = tx.QueryRow(`DELETE FROM task_scope WHERE id=$1 AND task_id=$2 RETURNING kind, company_id`, scopeID, taskID).
+		Scan(&kind, &companyID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if kind == "company" && companyID.Valid {
+		if _, err := tx.Exec(`DELETE FROM task_scope_egress WHERE task_id=$1 AND company_id=$2`, taskID, companyID.Int64); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ListTaskScope returns all scope rows for a task.
 func (s *AssetStore) ListTaskScope(taskID int64) ([]TaskScope, error) {
 	rows, err := s.db.Query(`
 SELECT ts.id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
-       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,'')
+       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,''), COALESCE(ts.expanded,false),
+       COALESCE(ts.approved_by_operator,false)
 FROM task_scope ts
 LEFT JOIN companies c ON c.id=ts.company_id
 WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
@@ -254,7 +420,7 @@ WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
 	for rows.Next() {
 		var t TaskScope
 		var cid int64
-		if err := rows.Scan(&t.ID, &t.Kind, &cid, &t.CompanyName, &t.Domain, &t.Net, &t.Value, &t.Source, &t.Reason); err != nil {
+		if err := rows.Scan(&t.ID, &t.Kind, &cid, &t.CompanyName, &t.Domain, &t.Net, &t.Value, &t.Source, &t.Reason, &t.Expanded, &t.ApprovedByOperator); err != nil {
 			return nil, err
 		}
 		t.TaskID = taskID
@@ -294,6 +460,7 @@ type Coverage struct {
 	// Coverage ledger (entries, gaps, unexamined, findings_by_class, completeness),
 	// flattened into the same document; nil when the feature is off.
 	*CoverageLedger
+	Frontier *CoverageFrontierReport `json:"frontier,omitempty"`
 }
 
 // CoverageEnabled reports whether a task has the asset-coverage feature turned on
